@@ -2,10 +2,19 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
+const Razorpay = require('razorpay');
+const crypto = require('crypto');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Razorpay instance
+const razorpay = new Razorpay({
+  key_id: 'rzp_test_SAUHYMu7w510i6',
+  key_secret: 'f5b5yEdZNKG14uvPRNVjfFQM'
+});
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -17,6 +26,9 @@ const io = new Server(server, {
 
 // Store active game rooms
 const gameRooms = new Map();
+
+// Store payment status
+const paymentStatus = new Map();
 
 // Generate random 6-digit game code
 function generateGameCode() {
@@ -166,6 +178,224 @@ app.get('/health', (req, res) => {
     activeGames: gameRooms.size,
     timestamp: new Date().toISOString()
   });
+});
+
+// Razorpay: Payment page (for React Native WebBrowser)
+app.get('/payment', (req, res) => {
+  const { order_id, amount, name, description, email, game_money } = req.query;
+  
+  // Store initial payment info
+  paymentStatus.set(order_id, {
+    orderId: order_id,
+    gameMoney: parseInt(game_money) || 0,
+    paid: false,
+    createdAt: Date.now()
+  });
+  
+  res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>Monopoly Brain Payment</title>
+      <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+      <style>
+        body {
+          font-family: Arial, sans-serif;
+          display: flex;
+          justify-content: center;
+          align-items: center;
+          height: 100vh;
+          margin: 0;
+          background: linear-gradient(135deg, #166534, #14532d);
+          color: white;
+        }
+        .container {
+          text-align: center;
+          padding: 20px;
+        }
+        .spinner {
+          border: 4px solid rgba(255,255,255,0.3);
+          border-top: 4px solid #eab308;
+          border-radius: 50%;
+          width: 40px;
+          height: 40px;
+          animation: spin 1s linear infinite;
+          margin: 20px auto;
+        }
+        @keyframes spin {
+          0% { transform: rotate(0deg); }
+          100% { transform: rotate(360deg); }
+        }
+      </style>
+    </head>
+    <body>
+      <div class="container">
+        <h2>🎮 Monopoly Brain</h2>
+        <div class="spinner"></div>
+        <p>Opening payment gateway...</p>
+      </div>
+      <script>
+        const options = {
+          key: 'rzp_test_SAUHYMu7w510i6',
+          amount: '${amount}',
+          currency: 'INR',
+          name: 'Monopoly Brain',
+          description: '${description}',
+          order_id: '${order_id}',
+          prefill: {
+            name: '${name}',
+            email: '${email}'
+          },
+          theme: {
+            color: '#eab308'
+          },
+          handler: function(response) {
+            fetch('/verify-payment', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature
+              })
+            })
+            .then(res => res.json())
+            .then(data => {
+              if (data.verified) {
+                // Show success message
+                document.body.innerHTML = '<div class="container"><h2>✅ Payment Successful!</h2><p>Redirecting to app...</p></div>';
+                
+                // Redirect back to app with success
+                const amount = '${amount}' / 100; // Convert paise to rupees
+                const gameMoney = '${game_money}';
+                const redirectUrl = 'monopolybrain://payment-success?amount=' + amount + '&payment_id=' + response.razorpay_payment_id + '&game_money=' + gameMoney;
+                
+                // Also log success on server
+                fetch('/payment-success-log?order_id=${order_id}&payment_id=' + response.razorpay_payment_id + '&game_money=${game_money}');
+                
+                window.location.href = redirectUrl;
+                
+                // Fallback: If redirect doesn't work, show close message
+                setTimeout(() => {
+                  document.body.innerHTML = '<div class="container"><h2>✅ Payment Successful!</h2><p>You can close this window now.</p></div>';
+                }, 2000);
+              } else {
+                document.body.innerHTML = '<div class="container"><h2>❌ Verification Failed!</h2><p>Redirecting...</p></div>';
+                window.location.href = 'monopolybrain://payment-failed?reason=verification_failed';
+                setTimeout(() => {
+                  document.body.innerHTML = '<div class="container"><h2>❌ Verification Failed!</h2><p>You can close this window.</p></div>';
+                }, 2000);
+              }
+            })
+            .catch(error => {
+              document.body.innerHTML = '<div class="container"><h2>❌ Network Error!</h2><p>Redirecting...</p></div>';
+              window.location.href = 'monopolybrain://payment-failed?reason=network_error';
+              setTimeout(() => {
+                document.body.innerHTML = '<div class="container"><h2>❌ Network Error!</h2><p>You can close this window.</p></div>';
+              }, 2000);
+            });
+          },
+          modal: {
+            ondismiss: function() {
+              document.body.innerHTML = '<div class="container"><h2>⚠️ Payment Cancelled</h2><p>Redirecting...</p></div>';
+              window.location.href = 'monopolybrain://payment-failed?reason=cancelled';
+              setTimeout(() => {
+                document.body.innerHTML = '<div class="container"><h2>⚠️ Payment Cancelled</h2><p>You can close this window.</p></div>';
+              }, 2000);
+            }
+          }
+        };
+        
+        const rzp = new Razorpay(options);
+        rzp.on('payment.failed', function(response) {
+          document.body.innerHTML = '<div class="container"><h2>❌ Payment Failed!</h2><p>' + response.error.description + '</p><p>Redirecting...</p></div>';
+          window.location.href = 'monopolybrain://payment-failed?reason=' + encodeURIComponent(response.error.description);
+          setTimeout(() => {
+            document.body.innerHTML = '<div class="container"><h2>❌ Payment Failed!</h2><p>' + response.error.description + '</p><p>You can close this window.</p></div>';
+          }, 2000);
+        });
+        
+        rzp.open();
+      </script>
+    </body>
+    </html>
+  `);
+});
+
+// Razorpay: Create order
+app.post('/create-order', async (req, res) => {
+  try {
+    const { amount, currency = 'INR', receipt } = req.body;
+
+    const options = {
+      amount: amount * 100, // amount in paise
+      currency: currency,
+      receipt: receipt || `receipt_${Date.now()}`
+    };
+
+    const order = await razorpay.orders.create(options);
+    res.json(order);
+  } catch (error) {
+    console.error('Order creation error:', error);
+    res.status(500).json({ error: 'Failed to create order', message: error.message });
+  }
+});
+
+// Razorpay: Verify payment
+app.post('/verify-payment', (req, res) => {
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+
+    const sign = razorpay_order_id + '|' + razorpay_payment_id;
+    const expectedSign = crypto
+      .createHmac('sha256', 'f5b5yEdZNKG14uvPRNVjfFQM')
+      .update(sign.toString())
+      .digest('hex');
+
+    if (razorpay_signature === expectedSign) {
+      res.json({ verified: true, message: 'Payment verified successfully' });
+    } else {
+      res.status(400).json({ verified: false, message: 'Invalid signature' });
+    }
+  } catch (error) {
+    console.error('Payment verification error:', error);
+    res.status(500).json({ verified: false, error: 'Verification failed', message: error.message });
+  }
+});
+
+// Log successful payment
+app.get('/payment-success-log', (req, res) => {
+  const { order_id, payment_id, game_money } = req.query;
+  
+  if (paymentStatus.has(order_id)) {
+    paymentStatus.set(order_id, {
+      ...paymentStatus.get(order_id),
+      paid: true,
+      paymentId: payment_id,
+      gameMoney: parseInt(game_money) || 0,
+      paidAt: Date.now()
+    });
+    console.log('✅ Payment logged:', order_id, payment_id);
+  }
+  
+  res.json({ success: true });
+});
+
+// Check payment status
+app.get('/check-payment-status', (req, res) => {
+  const { order_id } = req.query;
+  
+  const status = paymentStatus.get(order_id);
+  
+  if (status && status.paid) {
+    res.json({
+      paid: true,
+      payment_id: status.paymentId,
+      game_money: status.gameMoney
+    });
+  } else {
+    res.json({ paid: false });
+  }
 });
 
 const PORT = process.env.PORT || 3000;
