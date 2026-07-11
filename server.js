@@ -4,16 +4,24 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
+const dotenv = require('dotenv')
+dotenv.config();
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Razorpay instance
+const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
+const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
+
+if (!razorpayKeySecret) {
+  console.warn('RAZORPAY_KEY_SECRET is not set. Payment creation and verification will fail until it is configured.');
+}
+
 const razorpay = new Razorpay({
-  key_id: 'rzp_test_SAUHYMu7w510i6',
-  key_secret: 'f5b5yEdZNKG14uvPRNVjfFQM'
+  key_id: razorpayKeyId,
+  key_secret: razorpayKeySecret || ''
 });
 
 const server = http.createServer(app);
@@ -26,16 +34,37 @@ const io = new Server(server, {
 
 // Store active game rooms
 const gameRooms = new Map();
+const roomCleanupTimers = new Map();
 
-// Store payment status
-const paymentStatus = new Map();
-
-// Generate random 6-digit game code
 function generateGameCode() {
   return Math.floor(100000 + Math.random() * 900000).toString();
 }
 
-// Socket.IO connection handler
+function clearRoomCleanupTimer(gameCode) {
+  const timer = roomCleanupTimers.get(gameCode);
+  if (timer) {
+    clearTimeout(timer);
+    roomCleanupTimers.delete(gameCode);
+  }
+}
+
+function scheduleRoomCleanup(gameCode, reason) {
+  clearRoomCleanupTimer(gameCode);
+
+  const timer = setTimeout(() => {
+    const room = gameRooms.get(gameCode);
+    if (!room) {
+      return;
+    }
+
+    gameRooms.delete(gameCode);
+    roomCleanupTimers.delete(gameCode);
+    console.log(`Cleaned up game room ${gameCode} after ${reason}`);
+  }, 2 * 60 * 1000);
+
+  roomCleanupTimers.set(gameCode, timer);
+}
+
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
 
@@ -43,7 +72,6 @@ io.on('connection', (socket) => {
   socket.on('create-game', (callback) => {
     let gameCode = generateGameCode();
     
-    // Ensure unique code
     while (gameRooms.has(gameCode)) {
       gameCode = generateGameCode();
     }
@@ -60,6 +88,25 @@ io.on('connection', (socket) => {
     console.log(`Game created with code: ${gameCode}`);
     
     callback({ success: true, gameCode });
+  });
+
+  socket.on('resume-game', ({ gameCode, role }, callback) => {
+    const room = gameRooms.get(gameCode);
+
+    if (!room) {
+      callback?.({ success: false, message: 'Game room not found' });
+      return;
+    }
+
+    clearRoomCleanupTimer(gameCode);
+    socket.join(gameCode);
+
+    if (role === 'host') {
+      room.host = socket.id;
+    }
+
+    console.log(`Socket ${socket.id} resumed game ${gameCode} as ${role}`);
+    callback?.({ success: true, gameCode, isHost: role === 'host' });
   });
 
   // Join existing game room
@@ -82,45 +129,38 @@ io.on('connection', (socket) => {
     callback({ success: true, gameCode, isHost: false, players: room.players });
   });
 
-  // Player submits their name
   socket.on('submit-player-name', ({ gameCode, name }) => {
     const room = gameRooms.get(gameCode);
     if (room) {
-      // Add player name if not already in the list
       if (!room.players.includes(name)) {
         room.players.push(name);
       }
       
-      // Notify all players in room with updated player list
       io.to(gameCode).emit('player-joined', { players: room.players });
     }
   });
 
-  // Start the game (host only)
   socket.on('start-game', ({ gameCode }) => {
     const room = gameRooms.get(gameCode);
     if (room && room.host === socket.id) {
       room.gameStarted = true;
       
-      // Broadcast to all players
       io.to(gameCode).emit('game-started', { players: room.players });
     }
   });
 
-  // Sync player balance update
   socket.on('update-balance', ({ gameCode, playerId, newBalance }) => {
     const room = gameRooms.get(gameCode);
     if (room && room.gameStarted) {
-      // Broadcast to all players except sender
+
       socket.to(gameCode).emit('balance-updated', { playerId, newBalance });
     }
   });
 
-  // Transaction performed
   socket.on('transaction', ({ gameCode, transaction }) => {
     const room = gameRooms.get(gameCode);
     if (room && room.gameStarted) {
-      // Broadcast transaction to all players
+
       io.to(gameCode).emit('transaction-received', transaction);
     }
   });
@@ -129,23 +169,20 @@ io.on('connection', (socket) => {
   socket.on('disconnect', () => {
     console.log('User disconnected:', socket.id);
     
-    // Find and clean up game rooms
     for (const [gameCode, room] of gameRooms.entries()) {
       if (room.host === socket.id) {
-        // Host disconnected, notify all players and end game
         io.to(gameCode).emit('host-disconnected');
-        gameRooms.delete(gameCode);
+        scheduleRoomCleanup(gameCode, 'host disconnect');
       } else {
-        // Remove player from room
         room.players = room.players.filter(p => p.socketId !== socket.id);
         io.to(gameCode).emit('player-left', { socketId: socket.id });
       }
     }
   });
 
-  // Leave game
   socket.on('leave-game', (gameCode) => {
     socket.leave(gameCode);
+    clearRoomCleanupTimer(gameCode);
     const room = gameRooms.get(gameCode);
     
     if (room) {
@@ -160,7 +197,6 @@ io.on('connection', (socket) => {
   });
 });
 
-// Cleanup old rooms (older than 24 hours)
 setInterval(() => {
   const now = Date.now();
   for (const [gameCode, room] of gameRooms.entries()) {
@@ -169,7 +205,7 @@ setInterval(() => {
       console.log(`Cleaned up old game room: ${gameCode}`);
     }
   }
-}, 60 * 60 * 1000); // Run every hour
+}, 60 * 60 * 1000);
 
 // Health check endpoint
 app.get('/health', (req, res) => {
@@ -180,19 +216,18 @@ app.get('/health', (req, res) => {
   });
 });
 
-// Razorpay: Payment page (for React Native WebBrowser)
-app.get('/payment', (req, res) => {
-  const { order_id, amount, name, description, email, game_money } = req.query;
-  
-  // Store initial payment info
-  paymentStatus.set(order_id, {
-    orderId: order_id,
-    gameMoney: parseInt(game_money) || 0,
-    paid: false,
-    createdAt: Date.now()
+function renderPaymentPage({ orderId, amount, name, description, email, gameMoney }) {
+  const paymentPageConfig = JSON.stringify({
+    orderId,
+    amount,
+    name,
+    description,
+    email,
+    gameMoney,
+    keyId: razorpayKeyId,
   });
-  
-  res.send(`
+
+  return `
     <!DOCTYPE html>
     <html>
     <head>
@@ -230,21 +265,30 @@ app.get('/payment', (req, res) => {
     </head>
     <body>
       <div class="container">
-        <h2>🎮 Monopoly Brain</h2>
+        <h2>Monopoly Brain</h2>
         <div class="spinner"></div>
         <p>Opening payment gateway...</p>
       </div>
       <script>
+        const config = ${paymentPageConfig};
+        let redirected = false;
+
+        const redirectOnce = (url) => {
+          if (redirected) return;
+          redirected = true;
+          window.location.href = url;
+        };
+
         const options = {
-          key: 'rzp_test_SAUHYMu7w510i6',
-          amount: '${amount}',
+          key: config.keyId,
+          amount: config.amount,
           currency: 'INR',
           name: 'Monopoly Brain',
-          description: '${description}',
-          order_id: '${order_id}',
+          description: config.description,
+          order_id: config.orderId,
           prefill: {
-            name: '${name}',
-            email: '${email}'
+            name: config.name,
+            email: config.email
           },
           theme: {
             color: '#eab308'
@@ -262,70 +306,56 @@ app.get('/payment', (req, res) => {
             .then(res => res.json())
             .then(data => {
               if (data.verified) {
-                // Show success message
-                document.body.innerHTML = '<div class="container"><h2>✅ Payment Successful!</h2><p>Redirecting to app...</p></div>';
-                
-                // Redirect back to app with success
-                const amount = '${amount}' / 100; // Convert paise to rupees
-                const gameMoney = '${game_money}';
-                const redirectUrl = 'monopolybrain://payment-success?amount=' + amount + '&payment_id=' + response.razorpay_payment_id + '&game_money=' + gameMoney;
-                
-                // Also log success on server
-                fetch('/payment-success-log?order_id=${order_id}&payment_id=' + response.razorpay_payment_id + '&game_money=${game_money}');
-                
-                window.location.href = redirectUrl;
-                
-                // Fallback: If redirect doesn't work, show close message
-                setTimeout(() => {
-                  document.body.innerHTML = '<div class="container"><h2>✅ Payment Successful!</h2><p>You can close this window now.</p></div>';
-                }, 2000);
+                const redirectUrl = 'monopolybrain://payment-success?amount=' + encodeURIComponent(String(config.amount / 100)) + '&payment_id=' + encodeURIComponent(response.razorpay_payment_id) + '&game_money=' + encodeURIComponent(String(config.gameMoney));
+                redirectOnce(redirectUrl);
               } else {
-                document.body.innerHTML = '<div class="container"><h2>❌ Verification Failed!</h2><p>Redirecting...</p></div>';
-                window.location.href = 'monopolybrain://payment-failed?reason=verification_failed';
-                setTimeout(() => {
-                  document.body.innerHTML = '<div class="container"><h2>❌ Verification Failed!</h2><p>You can close this window.</p></div>';
-                }, 2000);
+                redirectOnce('monopolybrain://payment-failed?reason=' + encodeURIComponent('verification_failed'));
               }
             })
-            .catch(error => {
-              document.body.innerHTML = '<div class="container"><h2>❌ Network Error!</h2><p>Redirecting...</p></div>';
-              window.location.href = 'monopolybrain://payment-failed?reason=network_error';
-              setTimeout(() => {
-                document.body.innerHTML = '<div class="container"><h2>❌ Network Error!</h2><p>You can close this window.</p></div>';
-              }, 2000);
+            .catch(() => {
+              redirectOnce('monopolybrain://payment-failed?reason=' + encodeURIComponent('network_error'));
             });
           },
           modal: {
             ondismiss: function() {
-              document.body.innerHTML = '<div class="container"><h2>⚠️ Payment Cancelled</h2><p>Redirecting...</p></div>';
-              window.location.href = 'monopolybrain://payment-failed?reason=cancelled';
-              setTimeout(() => {
-                document.body.innerHTML = '<div class="container"><h2>⚠️ Payment Cancelled</h2><p>You can close this window.</p></div>';
-              }, 2000);
+              redirectOnce('monopolybrain://payment-failed?reason=' + encodeURIComponent('cancelled'));
             }
           }
         };
-        
+
         const rzp = new Razorpay(options);
         rzp.on('payment.failed', function(response) {
-          document.body.innerHTML = '<div class="container"><h2>❌ Payment Failed!</h2><p>' + response.error.description + '</p><p>Redirecting...</p></div>';
-          window.location.href = 'monopolybrain://payment-failed?reason=' + encodeURIComponent(response.error.description);
-          setTimeout(() => {
-            document.body.innerHTML = '<div class="container"><h2>❌ Payment Failed!</h2><p>' + response.error.description + '</p><p>You can close this window.</p></div>';
-          }, 2000);
+          const reason = response && response.error && response.error.description ? response.error.description : 'payment_failed';
+          redirectOnce('monopolybrain://payment-failed?reason=' + encodeURIComponent(reason));
         });
-        
+
         rzp.open();
       </script>
     </body>
     </html>
-  `);
+  `;
+}
+
+app.get('/payment', (req, res) => {
+  const { order_id, amount, name, description, email, game_money } = req.query;
+
+  res.send(renderPaymentPage({
+    orderId: order_id,
+    amount,
+    name,
+    description,
+    email,
+    gameMoney: game_money,
+  }));
 });
 
-// Razorpay: Create order
 app.post('/create-order', async (req, res) => {
   try {
     const { amount, currency = 'INR', receipt } = req.body;
+
+    if (!razorpayKeySecret) {
+      return res.status(500).json({ error: 'Razorpay secret is not configured' });
+    }
 
     const options = {
       amount: amount * 100, // amount in paise
@@ -341,14 +371,17 @@ app.post('/create-order', async (req, res) => {
   }
 });
 
-// Razorpay: Verify payment
 app.post('/verify-payment', (req, res) => {
   try {
+    if (!razorpayKeySecret) {
+      return res.status(500).json({ verified: false, error: 'Razorpay secret is not configured' });
+    }
+
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
     const sign = razorpay_order_id + '|' + razorpay_payment_id;
     const expectedSign = crypto
-      .createHmac('sha256', 'f5b5yEdZNKG14uvPRNVjfFQM')
+      .createHmac('sha256', razorpayKeySecret)
       .update(sign.toString())
       .digest('hex');
 
@@ -363,42 +396,7 @@ app.post('/verify-payment', (req, res) => {
   }
 });
 
-// Log successful payment
-app.get('/payment-success-log', (req, res) => {
-  const { order_id, payment_id, game_money } = req.query;
-  
-  if (paymentStatus.has(order_id)) {
-    paymentStatus.set(order_id, {
-      ...paymentStatus.get(order_id),
-      paid: true,
-      paymentId: payment_id,
-      gameMoney: parseInt(game_money) || 0,
-      paidAt: Date.now()
-    });
-    console.log('✅ Payment logged:', order_id, payment_id);
-  }
-  
-  res.json({ success: true });
-});
-
-// Check payment status
-app.get('/check-payment-status', (req, res) => {
-  const { order_id } = req.query;
-  
-  const status = paymentStatus.get(order_id);
-  
-  if (status && status.paid) {
-    res.json({
-      paid: true,
-      payment_id: status.paymentId,
-      game_money: status.gameMoney
-    });
-  } else {
-    res.json({ paid: false });
-  }
-});
-
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT;
 server.listen(PORT, () => {
   console.log(`Socket.IO server running on port ${PORT}`);
 });
